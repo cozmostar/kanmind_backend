@@ -1,3 +1,5 @@
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import status, viewsets
@@ -8,7 +10,7 @@ from rest_framework.views import APIView
 from rest_framework.authtoken.models import Token
 
 from ..models import Board, Comment, Task, UserAccount
-from .permissions import IsBoardMemberOrOwner, IsBoardOwner, IsCommentAuthorOrBoardOwner, IsTaskAccessible
+from .permissions import IsBoardMemberOrOwner, IsBoardOwner, IsCommentAuthor, IsTaskAccessible, IsTaskCreatorOrBoardOwner
 from .serializers import (
     BoardTaskSerializer,
     BoardWriteSerializer,
@@ -64,6 +66,10 @@ class EmailCheckView(APIView):
         email = request.query_params.get('email', '').strip().lower()
         if not email:
             return Response({'email': ['This query parameter is required.']}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            validate_email(email)
+        except ValidationError:
+            return Response({'email': ['Enter a valid email address.']}, status=status.HTTP_400_BAD_REQUEST)
         user = get_object_or_404(UserAccount, email=email)
         return Response(UserSummarySerializer(user).data)
 
@@ -86,11 +92,6 @@ class BoardViewSet(viewsets.ModelViewSet):
                 tasks_high_prio_count=Count('tasks', filter=Q(tasks__priority=Task.PRIORITY_HIGH), distinct=True),
             )
         )
-
-    def get_serializer_class(self):
-        if self.action in {'create', 'update', 'partial_update'}:
-            return BoardWriteSerializer
-        return BoardWriteSerializer
 
     def list(self, request, *args, **kwargs):
         boards = self.get_queryset()
@@ -127,9 +128,9 @@ class BoardViewSet(viewsets.ModelViewSet):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     def get_permissions(self):
-        if self.action in {'update', 'partial_update', 'destroy'}:
+        if self.action == 'destroy':
             return [IsAuthenticated(), IsBoardOwner()]
-        if self.action == 'retrieve':
+        if self.action in {'retrieve', 'update', 'partial_update'}:
             return [IsAuthenticated(), IsBoardMemberOrOwner()]
         return [IsAuthenticated()]
 
@@ -178,23 +179,11 @@ class TaskViewSet(viewsets.ModelViewSet):
         serializer.save(created_by=self.request.user)
 
     def get_permissions(self):
-        if self.action in {'update', 'partial_update', 'destroy', 'comments'}:
+        if self.action == 'destroy':
+            return [IsAuthenticated(), IsTaskCreatorOrBoardOwner()]
+        if self.action in {'update', 'partial_update', 'comments'}:
             return [IsAuthenticated(), IsTaskAccessible()]
         return [IsAuthenticated()]
-
-    def list(self, request, *args, **kwargs):
-        return Response(self.get_serializer(self.get_queryset(), many=True).data)
-
-    def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        task = serializer.save(created_by=request.user)
-        return Response(self.get_serializer(task).data, status=status.HTTP_201_CREATED)
-
-    def retrieve(self, request, *args, **kwargs):
-        task = self.get_object()
-        self.check_object_permissions(request, task)
-        return Response(self.get_serializer(task).data)
 
     def update(self, request, *args, **kwargs):
         task = self.get_object()
@@ -243,7 +232,7 @@ class CommentDetailView(APIView):
     def delete(self, request, task_id, comment_id):
         comment = get_object_or_404(Comment, id=comment_id, task_id=task_id)
         self.check_object_permissions(request, comment.task)
-        if comment.author != request.user and comment.task.board.owner != request.user:
+        if not IsCommentAuthor().has_object_permission(request, self, comment):
             return Response(status=status.HTTP_403_FORBIDDEN)
         comment.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)

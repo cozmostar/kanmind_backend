@@ -71,6 +71,31 @@ class KanmindAPITests(APITestCase):
         self.assertEqual(response.data['email'], 'new@example.com')
         self.assertTrue(User.objects.filter(email='new@example.com').exists())
 
+    def test_registration_validation_errors(self):
+        duplicate_response = self.client.post(
+            '/api/registration/',
+            {
+                'fullname': 'Alice Duplicate',
+                'email': 'alice@example.com',
+                'password': 'password123',
+                'repeated_password': 'password123',
+            },
+            format='json',
+        )
+        self.assertEqual(duplicate_response.status_code, 400)
+
+        mismatch_response = self.client.post(
+            '/api/registration/',
+            {
+                'fullname': 'Mismatch User',
+                'email': 'mismatch@example.com',
+                'password': 'password123',
+                'repeated_password': 'different123',
+            },
+            format='json',
+        )
+        self.assertEqual(mismatch_response.status_code, 400)
+
     def test_login_returns_token_and_user_data(self):
         response = self.client.post(
             '/api/login/',
@@ -82,6 +107,13 @@ class KanmindAPITests(APITestCase):
         self.assertEqual(response.data['fullname'], 'Alice Example')
         self.assertIn('token', response.data)
 
+        response = self.client.post(
+            '/api/login/',
+            {'email': 'alice@example.com', 'password': 'wrong-password'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 400)
+
     def test_email_check_requires_auth_and_returns_user(self):
         response = self.client.get('/api/email-check/?email=bob@example.com')
         self.assertEqual(response.status_code, 401)
@@ -91,6 +123,12 @@ class KanmindAPITests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['email'], 'bob@example.com')
         self.assertEqual(response.data['fullname'], 'Bob Builder')
+
+        response = self.client.get('/api/email-check/?email=not-an-email')
+        self.assertEqual(response.status_code, 400)
+
+        response = self.client.get('/api/email-check/')
+        self.assertEqual(response.status_code, 400)
 
     def test_board_list_summary_and_detail(self):
         self.auth()
@@ -121,7 +159,7 @@ class KanmindAPITests(APITestCase):
         )
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.data['title'], 'New Board')
-        self.assertEqual(response.data['member_count'], 2)
+        self.assertEqual(response.data['member_count'], 1)
 
         board_id = response.data['id']
         patch_response = self.client.patch(
@@ -140,6 +178,22 @@ class KanmindAPITests(APITestCase):
         self.auth(self.bob)
         response = self.client.delete(f'/api/boards/{self.board.id}/')
         self.assertEqual(response.status_code, 403)
+
+    def test_board_member_can_update_board(self):
+        self.auth(self.bob)
+        response = self.client.patch(
+            f'/api/boards/{self.board.id}/',
+            {'title': 'Member Updated Board', 'members': [self.bob.id]},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['title'], 'Member Updated Board')
+        self.assertEqual(list(self.board.members.values_list('id', flat=True)), [self.bob.id])
+
+    def test_board_validation_rejects_short_title(self):
+        self.auth()
+        response = self.client.post('/api/boards/', {'title': 'No'}, format='json')
+        self.assertEqual(response.status_code, 400)
 
     def test_task_endpoints_and_filters(self):
         self.auth(self.bob)
@@ -190,6 +244,41 @@ class KanmindAPITests(APITestCase):
         self.assertEqual(delete_response.status_code, 204)
         self.assertFalse(Task.objects.filter(id=task_id).exists())
 
+    def test_task_delete_requires_creator_or_board_owner(self):
+        self.auth(self.bob)
+        response = self.client.delete(f'/api/tasks/{self.task.id}/')
+        self.assertEqual(response.status_code, 403)
+
+        self.auth(self.charlie)
+        response = self.client.delete(f'/api/tasks/{self.task.id}/')
+        self.assertEqual(response.status_code, 403)
+
+    def test_task_validation_rejects_board_change_and_non_member_create(self):
+        other_board = Board.objects.create(title='Other Board', owner=self.charlie)
+
+        self.auth()
+        response = self.client.patch(
+            f'/api/tasks/{self.task.id}/',
+            {'board': other_board.id},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 400)
+
+        self.auth(self.charlie)
+        response = self.client.post(
+            '/api/tasks/',
+            {
+                'board': self.board.id,
+                'title': 'Illegal Task',
+                'description': 'No access',
+                'status': 'to-do',
+                'priority': 'low',
+                'due_date': '2026-07-01',
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 400)
+
     def test_task_comments(self):
         self.auth()
         response = self.client.get(f'/api/tasks/{self.task.id}/comments/')
@@ -209,11 +298,46 @@ class KanmindAPITests(APITestCase):
         delete_response = self.client.delete(f'/api/tasks/{self.task.id}/comments/{comment_id}/')
         self.assertEqual(delete_response.status_code, 204)
 
-    def test_comment_delete_by_board_owner_or_author(self):
+        response = self.client.post(
+            f'/api/tasks/{self.task.id}/comments/',
+            {'content': '   '},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_comment_delete_requires_author(self):
         other_comment = Comment.objects.create(task=self.task, author=self.bob, content='Review this')
         self.auth()
         response = self.client.delete(f'/api/tasks/{self.task.id}/comments/{other_comment.id}/')
-        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response.status_code, 403)
+
+    def test_model_manager_and_string_helpers(self):
+        with self.assertRaises(ValueError):
+            User.objects.create_user(email='', fullname='No Email', password='password123')
+
+        with self.assertRaises(ValueError):
+            User.objects.create_user(email='missing-name@example.com', fullname='', password='password123')
+
+        with self.assertRaises(ValueError):
+            User.objects.create_superuser(
+                email='staff@example.com',
+                fullname='Staff User',
+                password='password123',
+                is_staff=False,
+            )
+
+        with self.assertRaises(ValueError):
+            User.objects.create_superuser(
+                email='super@example.com',
+                fullname='Super User',
+                password='password123',
+                is_superuser=False,
+            )
+
+        self.assertEqual(str(self.alice), 'Alice Example')
+        self.assertEqual(str(self.board), 'KanMind Board')
+        self.assertEqual(str(self.task), 'Build API')
+        self.assertTrue(str(self.comment).startswith('Alice Example: Initial note'))
 
     def test_unauthorized_board_access(self):
         self.client.credentials()

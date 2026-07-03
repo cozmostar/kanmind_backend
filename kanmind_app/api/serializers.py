@@ -17,7 +17,10 @@ class RegistrationSerializer(serializers.Serializer):
     repeated_password = serializers.CharField(write_only=True, min_length=8)
 
     def validate_email(self, value):
-        return value.strip().lower()
+        email = value.strip().lower()
+        if UserAccount.objects.filter(email=email).exists():
+            raise serializers.ValidationError('A user with this email already exists.')
+        return email
 
     def validate(self, attrs):
         if attrs['password'] != attrs['repeated_password']:
@@ -70,7 +73,7 @@ class BoardWriteSerializer(serializers.ModelSerializer):
         members = validated_data.pop('members', [])
         request = self.context['request']
         board = Board.objects.create(owner=request.user, **validated_data)
-        board.members.set({request.user, *members})
+        board.members.set(members)
         return board
 
     def update(self, instance, validated_data):
@@ -78,7 +81,7 @@ class BoardWriteSerializer(serializers.ModelSerializer):
         instance.title = validated_data.get('title', instance.title).strip()
         instance.save(update_fields=['title', 'updated_at'])
         if members is not None:
-            instance.members.set({instance.owner, *members})
+            instance.members.set(members)
         return instance
 
 
@@ -124,6 +127,8 @@ class BoardTaskSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         board = attrs.get('board', getattr(self.instance, 'board', None))
         user = self.context['request'].user
+        if self.instance and 'board' in attrs and attrs['board'] != self.instance.board:
+            raise serializers.ValidationError({'board': 'Changing the board is not allowed.'})
         if board and user not in board.members.all() and board.owner != user:
             raise serializers.ValidationError({'board': 'You are not a member of this board.'})
         return attrs

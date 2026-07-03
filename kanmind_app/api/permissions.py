@@ -19,7 +19,12 @@ class IsTaskAccessible(BasePermission):
         return board.owner == user or board.members.filter(id=user.id).exists()
 
 
-class IsCommentAuthorOrBoardOwner(BasePermission):
+class IsTaskCreatorOrBoardOwner(BasePermission):
     def has_object_permission(self, request, view, obj):
         user = request.user
-        return obj.author == user or obj.task.board.owner == user
+        return obj.created_by == user or obj.board.owner == user
+
+
+class IsCommentAuthor(BasePermission):
+    def has_object_permission(self, request, view, obj):
+        return obj.author == request.user
